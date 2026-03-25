@@ -247,20 +247,32 @@ class GraphitiAdapter(KnowledgeGraphAdapter):
         # 配置 Embedder 客户端（可独立配置）
         # 注意：一些 embedding API 不支持批量请求
         # 因此我们创建一个自定义包装器来确保每次只处理单个文本
-        embedder_config = OpenAIEmbedderConfig(
-            api_key=embedding_api_key,
-            base_url=embedding_base_url,
-            embedding_model=Config.EMBEDDING_MODEL,
-            embedding_dim=Config.EMBEDDING_DIM,
-        )
-        logger.debug("embedding_base_url:" + embedding_base_url)
-        base_embedder = OpenAIEmbedder(config=embedder_config)
+        
+        # 检测是否使用 MiniMax（其嵌入 API 与 OpenAI 格式不兼容）
+        if 'minimax' in embedding_base_url.lower():
+            from ..utils.minimax_embedder import MiniMaxEmbedder, MiniMaxEmbedderConfig
+            embedder_config = MiniMaxEmbedderConfig(
+                api_key=embedding_api_key,
+                base_url=embedding_base_url,
+                embedding_model=Config.EMBEDDING_MODEL,
+                embedding_dim=Config.EMBEDDING_DIM,
+            )
+            embedder_client = MiniMaxEmbedder(config=embedder_config)
+            logger.info(f"使用 MiniMax 嵌入模型: {Config.EMBEDDING_MODEL}, dim={Config.EMBEDDING_DIM}")
+        else:
+            embedder_config = OpenAIEmbedderConfig(
+                api_key=embedding_api_key,
+                base_url=embedding_base_url,
+                embedding_model=Config.EMBEDDING_MODEL,
+                embedding_dim=Config.EMBEDDING_DIM,
+            )
+            logger.debug("embedding_base_url:" + embedding_base_url)
+            base_embedder = OpenAIEmbedder(config=embedder_config)
 
-        # 使用自定义包装器，支持可配置的批处理大小
-        # 默认 batch_size=10（阿里百炼支持），可在 Config 中配置
-        batch_size = getattr(Config, 'EMBEDDING_BATCH_SIZE', 10)
-        embedder_client = SingleEmbeddingEmbedder(base_embedder, batch_size=batch_size)
-        logger.debug(f"model: {Config.EMBEDDING_MODEL}, batch_size: {batch_size}")
+            # 使用自定义包装器，支持可配置的批处理大小
+            batch_size = getattr(Config, 'EMBEDDING_BATCH_SIZE', 10)
+            embedder_client = SingleEmbeddingEmbedder(base_embedder, batch_size=batch_size)
+            logger.debug(f"model: {Config.EMBEDDING_MODEL}, batch_size: {batch_size}")
 
         self.client = Graphiti(
             uri=Config.NEO4J_URI,
@@ -388,14 +400,13 @@ class GraphitiAdapter(KnowledgeGraphAdapter):
         if entity_types:
             logger.info(f"Graphiti: 使用 {len(entity_types)} 个实体类型进行提取: {list(entity_types.keys())}")
 
-        # 使用 Graphiti 原生的 add_episode 方法
-        # 它会自动：1. 用 embedder 做嵌入 2. 用 LLM 提取实体和关系
-        for i, text in enumerate(texts):
-            episode_name = f"episode_{now.strftime('%Y%m%d%H%M%S')}_{i}"
+        import asyncio
 
-            try:
-                # 调用 Graphiti 原生 API，传入 entity_types
-                result = self._run_async(
+        async def process_batch(batch_texts):
+            tasks = []
+            for i, text in enumerate(batch_texts):
+                episode_name = f"episode_{now.strftime('%Y%m%d%H%M%S')}_{i}"
+                tasks.append(
                     self.client.add_episode(
                         name=episode_name,
                         episode_body=text,
@@ -406,18 +417,33 @@ class GraphitiAdapter(KnowledgeGraphAdapter):
                         entity_types=entity_types,  # 传入实体类型定义
                     )
                 )
+            # 并发执行，遇到异常也会作为结果返回，稍后我们统一检查抛出
+            return await asyncio.gather(*tasks, return_exceptions=True)
+
+        try:
+            # 这里的 texts 已经是根据外层分割好的一批数据（默认3条），直接并发
+            batch_results = self._run_async(process_batch(texts))
+
+            for i, result in enumerate(batch_results):
+                episode_name = f"episode_{now.strftime('%Y%m%d%H%M%S')}_{i}"
+                
+                if isinstance(result, Exception):
+                    import traceback
+                    tb_str = ''.join(traceback.format_exception(type(result), result, result.__traceback__))
+                    logger.error(f"添加 episode 并发执行失败: {str(result)}\n{tb_str}")
+                    raise Exception(f"构建知识图谱失败: {str(result)}")
 
                 # 从返回结果中获取 episode 的 uuid
                 episode_uuid = None
                 if result and hasattr(result, 'episode'):
                     episode_uuid = getattr(result.episode, 'uuid_', None) or getattr(result.episode, 'uuid', None)
 
-                logger.info(f"Graphiti 原生添加 episode {i+1}/{len(texts)}: {episode_uuid}")
+                logger.info(f"Graphiti 原生并发添加 episode {i+1}/{len(texts)}: {episode_uuid}")
                 results.append({"uuid": episode_uuid, "name": episode_name})
 
-            except Exception as e:
-                logger.error(f"添加 episode 失败: {str(e)}")
-                results.append({"uuid": None, "name": episode_name, "error": str(e)})
+        except Exception as e:
+            logger.error(f"批量添加 episode 发生致命错误: {str(e)}")
+            raise Exception(f"构建知识图谱失败: {str(e)}")
 
         logger.info(f"Graphiti 实体全部构建完成: {graph_id}, 共 {len(results)} 条")
         return results
@@ -584,7 +610,6 @@ class GraphitiAdapter(KnowledgeGraphAdapter):
             query = """
             MATCH (e1:Entity {uuid: $uuid})-[r]-(e2:Entity)
             RETURN r.uuid as uuid_, type(r) as name, r.fact as fact,
-                   r.fact_type as fact_type,
                    e1.uuid as source_node_uuid, e2.uuid as target_node_uuid,
                    e1.name as source_node_name, e2.name as target_node_name,
                    r.created_at as created_at
@@ -599,7 +624,6 @@ class GraphitiAdapter(KnowledgeGraphAdapter):
             query = """
             MATCH (e1:Entity {group_id: $group_id})-[r]-(e2:Entity {group_id: $group_id})
             RETURN r.uuid as uuid_, type(r) as name, r.fact as fact,
-                   r.fact_type as fact_type,
                    e1.uuid as source_node_uuid, e2.uuid as target_node_uuid,
                    e1.name as source_node_name, e2.name as target_node_name,
                    r.created_at as created_at, r.valid_at as valid_at,
@@ -715,7 +739,11 @@ def get_knowledge_graph_adapter(force_refresh: bool = False) -> KnowledgeGraphAd
     logger.info(f"[kg_adapter] 使用模式: {mode}")
 
     if mode == 'local':
-        _adapter_cache = GraphitiAdapter()
+        if Config.USE_GRAPHITI:
+            _adapter_cache = GraphitiAdapter()
+        else:
+            from app.services.kg_adapter_lightweight import LightweightKGAdapter
+            _adapter_cache = LightweightKGAdapter()
     elif mode == 'cloud':
         _adapter_cache = ZepCloudAdapter()
     else:

@@ -401,7 +401,7 @@ def build_graph():
                 # 创建图谱
                 task_manager.update_task(
                     task_id,
-                    message="创建Zep图谱...",
+                    message="创建知识图谱...",
                     progress=10
                 )
                 graph_id = builder.create_graph(name=graph_name)

@@ -42,8 +42,9 @@ class Config:
 
     # 知识图谱模式配置
     # cloud: 使用 Zep Cloud (默认)
-    # local: 使用 Graphiti + Neo4j (本地部署)
+    # local: 使用本地 Neo4j (如果 USE_GRAPHITI=True 则使用 Graphiti, 否则使用 LightweightKGAdapter)
     KNOWLEDGE_GRAPH_MODE = os.environ.get('KNOWLEDGE_GRAPH_MODE', 'cloud')
+    USE_GRAPHITI = os.environ.get('USE_GRAPHITI', 'False').lower() == 'true'
 
     # Zep Cloud 配置 (KNOWLEDGE_GRAPH_MODE=cloud 时需要)
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')

@@ -216,9 +216,57 @@ class CompatibleGraphitiClient(OpenAIGenericClient):
     与父类 OpenAIGenericClient 的唯一区别:
     - generate_response 中用简洁字段描述替代原始 JSON Schema
     - 对 LLM 响应做 Pydantic 校验 + Neo4j 安全过滤
+    - 重写 _generate_response 剥离 LLM 响应的 Markdown 代码块
 
     底层 _generate_response (标准 API + json_object 模式) 完全不变。
     """
+
+    async def _generate_response(
+        self,
+        messages: list[Message],
+        response_model: type[BaseModel] | None = None,
+        max_tokens: int = 1024,
+        model_size: ModelSize = ModelSize.medium,
+    ) -> dict[str, typing.Any]:
+        openai_messages = []
+        for m in messages:
+            content = self._clean_input(m.content)
+            if m.role == 'user':
+                openai_messages.append({'role': 'user', 'content': content})
+            elif m.role == 'system':
+                openai_messages.append({'role': 'system', 'content': content})
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.model or 'gpt-4o-mini',
+                messages=openai_messages,
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+                response_format={'type': 'json_object'},
+            )
+            result = response.choices[0].message.content or ''
+            result = result.strip()
+            # 移除推理模型（如 DeepSeek R1 / MiniMax）的 <think> 块
+            import re
+            result = re.sub(r'<think>.*?</think>', '', result, flags=re.DOTALL).strip()
+            
+            if result.startswith("```json"):
+                result = result[7:]
+            elif result.startswith("```"):
+                result = result[3:]
+            if result.endswith("```"):
+                result = result[:-3]
+            result = result.strip()
+            
+            if not result:
+                return {}
+            return json.loads(result)
+        except openai.RateLimitError as e:
+            raise RateLimitError from e
+        except Exception as e:
+            import traceback
+            logger.error(f"Error in generating LLM response: {e}\n{traceback.format_exc()}")
+            raise
+
 
     async def generate_response(
         self,
@@ -268,9 +316,9 @@ class CompatibleGraphitiClient(OpenAIGenericClient):
                         try:
                             validated = response_model.model_validate(remapped)
                             return validated.model_dump()
-                        except Exception:
-                            logger.warning(f"Remap also failed, sanitizing for Neo4j safety")
-                            return _sanitize_for_neo4j(remapped)
+                        except Exception as remap_ve:
+                            logger.warning(f"Remap also failed, throwing error to trigger LLM retry")
+                            raise ValueError(f"Validation failed: {ve}, Remap failed: {remap_ve}")
 
                 return result
 
