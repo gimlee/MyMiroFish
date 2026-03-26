@@ -93,13 +93,13 @@ sys.path.insert(0, _backend_dir)
 from dotenv import load_dotenv
 _env_file = os.path.join(_project_root, '.env')
 if os.path.exists(_env_file):
-    load_dotenv(_env_file)
+    load_dotenv(_env_file, override=True)
     print(f"已加载环境配置: {_env_file}")
 else:
     # 尝试加载 backend/.env
     _backend_env = os.path.join(_backend_dir, '.env')
     if os.path.exists(_backend_env):
-        load_dotenv(_backend_env)
+        load_dotenv(_backend_env, override=True)
         print(f"已加载环境配置: {_backend_env}")
 
 
@@ -200,6 +200,86 @@ REDDIT_ACTIONS = [
     ActionType.FOLLOW,
     ActionType.MUTE,
 ]
+
+
+def _get_int_env(name: str, default: int, minimum: int = 1) -> int:
+    """Read integer env var with bounds and fallback."""
+    raw = os.environ.get(name, "")
+    try:
+        value = int(raw)
+        return max(minimum, value)
+    except Exception:
+        return max(minimum, int(default))
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Best-effort detection of provider/client rate-limit failures."""
+    msg = str(exc).lower()
+    markers = (
+        "rate limit",
+        "rate_limit",
+        "429",
+        "too many requests",
+        "quota",
+        "exhausted after",
+    )
+    return any(m in msg for m in markers)
+
+
+async def _safe_env_step(
+    env,
+    actions: Dict[Any, Any],
+    log_info,
+    platform: str,
+    round_num: int,
+) -> bool:
+    """
+    Execute one env.step with retry/backoff for rate limit pressure.
+    Returns True on success, False when this round should be skipped.
+    """
+    if not actions:
+        return True
+
+    max_attempts = _get_int_env("SIMULATION_STEP_MAX_ATTEMPTS", 3, minimum=1)
+    base_sleep = float(os.environ.get("SIMULATION_STEP_RETRY_BASE_SECONDS", "1.2") or 1.2)
+    current_actions = dict(actions)
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            await env.step(current_actions)
+            return True
+        except Exception as e:
+            is_rl = _is_rate_limit_error(e)
+            if not is_rl:
+                log_info(
+                    f"Round {round_num + 1}: env.step failed ({platform}) - {e.__class__.__name__}: {str(e)[:220]}"
+                )
+                return False
+
+            if attempt >= max_attempts:
+                log_info(
+                    f"Round {round_num + 1}: rate-limit exhausted ({platform}), skip round. error={str(e)[:220]}"
+                )
+                return False
+
+            # Back off and reduce load for the next attempt.
+            sleep_s = base_sleep * (2 ** (attempt - 1)) + random.uniform(0.0, 0.4)
+            if len(current_actions) > 1:
+                keep = max(1, len(current_actions) // 2)
+                sampled_agents = random.sample(list(current_actions.keys()), keep)
+                current_actions = {agent: current_actions[agent] for agent in sampled_agents}
+                log_info(
+                    f"Round {round_num + 1}: rate-limit retry {attempt}/{max_attempts - 1} ({platform}), "
+                    f"shrink actions {len(actions)}->{len(current_actions)}, backoff {sleep_s:.1f}s"
+                )
+            else:
+                log_info(
+                    f"Round {round_num + 1}: rate-limit retry {attempt}/{max_attempts - 1} ({platform}), "
+                    f"backoff {sleep_s:.1f}s"
+                )
+            await asyncio.sleep(sleep_s)
+
+    return False
 
 
 # IPC相关常量
@@ -1014,10 +1094,16 @@ def create_model(config: Dict[str, Any], use_boost: bool = False):
         use_boost: 是否使用加速 LLM 配置（如果可用）
     """
     # 检查是否有加速配置
+    def _normalize_url(url: str) -> str:
+        return (url or "").strip().strip('"').strip("'")
+
+    def _is_http_url(url: str) -> bool:
+        return url.startswith("http://") or url.startswith("https://")
+
     boost_api_key = os.environ.get("LLM_BOOST_API_KEY", "")
-    boost_base_url = os.environ.get("LLM_BOOST_BASE_URL", "")
+    boost_base_url = _normalize_url(os.environ.get("LLM_BOOST_BASE_URL", ""))
     boost_model = os.environ.get("LLM_BOOST_MODEL_NAME", "")
-    has_boost_config = bool(boost_api_key)
+    has_boost_config = bool(boost_api_key and boost_base_url and _is_http_url(boost_base_url))
     
     # 根据参数和配置情况选择使用哪个 LLM
     if use_boost and has_boost_config:
@@ -1029,7 +1115,7 @@ def create_model(config: Dict[str, Any], use_boost: bool = False):
     else:
         # 使用通用配置
         llm_api_key = os.environ.get("LLM_API_KEY", "")
-        llm_base_url = os.environ.get("LLM_BASE_URL", "")
+        llm_base_url = _normalize_url(os.environ.get("LLM_BASE_URL", ""))
         llm_model = os.environ.get("LLM_MODEL_NAME", "")
         config_label = "[通用LLM]"
     
@@ -1045,7 +1131,13 @@ def create_model(config: Dict[str, Any], use_boost: bool = False):
         raise ValueError("缺少 API Key 配置，请在项目根目录 .env 文件中设置 LLM_API_KEY")
     
     if llm_base_url:
+        if not _is_http_url(llm_base_url):
+            raise ValueError(
+                f"LLM_BASE_URL / LLM_BOOST_BASE_URL format invalid, must start with http:// or https://, current: {llm_base_url}"
+            )
         os.environ["OPENAI_API_BASE_URL"] = llm_base_url
+    else:
+        os.environ.pop("OPENAI_API_BASE_URL", None)
     
     print(f"{config_label} model={llm_model}, base_url={llm_base_url[:40] if llm_base_url else '默认'}...")
     
@@ -1170,11 +1262,12 @@ async def run_twitter_simulation(
     if os.path.exists(db_path):
         os.remove(db_path)
     
+    llm_semaphore = _get_int_env("SIMULATION_LLM_SEMAPHORE", 8, minimum=1)
     result.env = oasis.make(
         agent_graph=result.agent_graph,
         platform=oasis.DefaultPlatformType.TWITTER,
         database_path=db_path,
-        semaphore=30,  # 限制最大并发 LLM 请求数，防止 API 过载
+        semaphore=llm_semaphore,  # configurable max concurrent LLM requests
     )
     
     await result.env.reset()
@@ -1221,7 +1314,9 @@ async def run_twitter_simulation(
                 pass
         
         if initial_actions:
-            await result.env.step(initial_actions)
+            ok = await _safe_env_step(result.env, initial_actions, log_info, "twitter", -1)
+            if not ok:
+                log_info("初始事件执行失败，按0动作继续")
             log_info(f"已发布 {len(initial_actions)} 条初始帖子")
     
     # 记录 round 0 结束
@@ -1269,7 +1364,11 @@ async def run_twitter_simulation(
             continue
         
         actions = {agent: LLMAction() for _, agent in active_agents}
-        await result.env.step(actions)
+        step_ok = await _safe_env_step(result.env, actions, log_info, "twitter", round_num)
+        if not step_ok:
+            if action_logger:
+                action_logger.log_round_end(round_num + 1, 0)
+            continue
         
         # 从数据库获取实际执行的动作并记录
         actual_actions, last_rowid = fetch_new_actions_from_db(
@@ -1361,11 +1460,12 @@ async def run_reddit_simulation(
     if os.path.exists(db_path):
         os.remove(db_path)
     
+    llm_semaphore = _get_int_env("SIMULATION_LLM_SEMAPHORE", 8, minimum=1)
     result.env = oasis.make(
         agent_graph=result.agent_graph,
         platform=oasis.DefaultPlatformType.REDDIT,
         database_path=db_path,
-        semaphore=30,  # 限制最大并发 LLM 请求数，防止 API 过载
+        semaphore=llm_semaphore,  # configurable max concurrent LLM requests
     )
     
     await result.env.reset()
@@ -1420,7 +1520,9 @@ async def run_reddit_simulation(
                 pass
         
         if initial_actions:
-            await result.env.step(initial_actions)
+            ok = await _safe_env_step(result.env, initial_actions, log_info, "reddit", -1)
+            if not ok:
+                log_info("初始事件执行失败，按0动作继续")
             log_info(f"已发布 {len(initial_actions)} 条初始帖子")
     
     # 记录 round 0 结束
@@ -1468,7 +1570,11 @@ async def run_reddit_simulation(
             continue
         
         actions = {agent: LLMAction() for _, agent in active_agents}
-        await result.env.step(actions)
+        step_ok = await _safe_env_step(result.env, actions, log_info, "reddit", round_num)
+        if not step_ok:
+            if action_logger:
+                action_logger.log_round_end(round_num + 1, 0)
+            continue
         
         # 从数据库获取实际执行的动作并记录
         actual_actions, last_rowid = fetch_new_actions_from_db(
@@ -1603,8 +1709,14 @@ async def main():
         results = await asyncio.gather(
             run_twitter_simulation(config, simulation_dir, twitter_logger, log_manager, args.max_rounds),
             run_reddit_simulation(config, simulation_dir, reddit_logger, log_manager, args.max_rounds),
+            return_exceptions=True,
         )
-        twitter_result, reddit_result = results
+        twitter_result = results[0] if not isinstance(results[0], Exception) else None
+        reddit_result = results[1] if not isinstance(results[1], Exception) else None
+        if isinstance(results[0], Exception):
+            log_manager.error(f"[Twitter] 任务异常退出: {results[0]}")
+        if isinstance(results[1], Exception):
+            log_manager.error(f"[Reddit] 任务异常退出: {results[1]}")
     
     total_elapsed = (datetime.now() - start_time).total_seconds()
     log_manager.info("=" * 60)

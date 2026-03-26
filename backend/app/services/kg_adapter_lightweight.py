@@ -689,16 +689,18 @@ class LightweightKGAdapter(KnowledgeGraphAdapter):
                 return data
         return None
 
-    def get_nodes(self, graph_id: str, limit: int = 100) -> List[Any]:
+    def get_nodes(self, graph_id: str, limit: int = 100, cursor: str = None) -> List[Any]:
         group_id = self._get_group(graph_id)
         with self._driver.session() as session:
             query = """
             MATCH (e:Entity {group_id: $group_id})
+            WHERE $cursor IS NULL OR e.uuid > $cursor
             RETURN e.uuid as uuid_, e.name as name, labels(e) as labels,
                    e.summary as summary, e.created_at as created_at
+            ORDER BY e.uuid ASC
             LIMIT $limit
             """
-            result = session.run(query, group_id=group_id, limit=limit)
+            result = session.run(query, group_id=group_id, limit=limit, cursor=cursor)
             nodes = []
             for record in result:
                 node = dict(record)
@@ -706,19 +708,21 @@ class LightweightKGAdapter(KnowledgeGraphAdapter):
                 nodes.append(node)
             return nodes
 
-    def get_edges(self, graph_id: str, limit: int = 100) -> List[Any]:
+    def get_edges(self, graph_id: str, limit: int = 100, cursor: str = None) -> List[Any]:
         group_id = self._get_group(graph_id)
         with self._driver.session() as session:
             query = """
             MATCH (e1:Entity {group_id: $group_id})-[r]-(e2:Entity {group_id: $group_id})
+            WHERE $cursor IS NULL OR r.uuid > $cursor
             RETURN r.uuid as uuid_, type(r) as name, r.fact as fact,
                    e1.uuid as source_node_uuid, e2.uuid as target_node_uuid,
                    e1.name as source_node_name, e2.name as target_node_name,
                    r.created_at as created_at, r.valid_at as valid_at,
                    r.invalid_at as invalid_at, r.expired_at as expired_at
+            ORDER BY r.uuid ASC
             LIMIT $limit
             """
-            result = session.run(query, group_id=group_id, limit=limit)
+            result = session.run(query, group_id=group_id, limit=limit, cursor=cursor)
             return [dict(record) for record in result]
 
     # -------------------------------------------------------------

@@ -510,11 +510,24 @@ const fetchRunStatus = async () => {
       
       // 检测模拟是否已完成（通过 runner_status 或平台完成状态判断）
       const isCompleted = data.runner_status === 'completed' || data.runner_status === 'stopped'
+      const isFailed = data.runner_status === 'failed'
       
       // 额外检查：如果后端还没来得及更新 runner_status，但平台已经报告完成
       // 通过检测 twitter_completed 和 reddit_completed 状态判断
       const platformsCompleted = checkPlatformsCompleted(data)
       
+      if (isFailed) {
+        const err = (data.error || '').toString().trim()
+        if (err) {
+          addLog(`✗ 模拟失败: ${err.slice(0, 300)}`)
+        } else {
+          addLog('✗ 模拟失败')
+        }
+        stopPolling()
+        emit('update-status', 'error')
+        return
+      }
+
       if (isCompleted || platformsCompleted) {
         if (platformsCompleted && !isCompleted) {
           addLog('✓ 检测到所有平台模拟已结束')

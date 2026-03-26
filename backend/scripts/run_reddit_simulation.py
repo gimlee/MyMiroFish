@@ -40,11 +40,11 @@ sys.path.insert(0, _backend_dir)
 from dotenv import load_dotenv
 _env_file = os.path.join(_project_root, '.env')
 if os.path.exists(_env_file):
-    load_dotenv(_env_file)
+    load_dotenv(_env_file, override=True)
 else:
     _backend_env = os.path.join(_backend_dir, '.env')
     if os.path.exists(_backend_env):
-        load_dotenv(_backend_env)
+        load_dotenv(_backend_env, override=True)
 
 
 import re
@@ -461,6 +461,7 @@ class RedditSimulationRunner:
         # 优先从 .env 读取配置
         llm_api_key = os.environ.get("LLM_API_KEY", "")
         llm_base_url = os.environ.get("LLM_BASE_URL", "")
+        llm_base_url = (llm_base_url or "").strip().strip('"').strip("'")
         llm_model = os.environ.get("LLM_MODEL_NAME", "")
         
         # 如果 .env 中没有，则使用 config 作为备用
@@ -475,7 +476,13 @@ class RedditSimulationRunner:
             raise ValueError("缺少 API Key 配置，请在项目根目录 .env 文件中设置 LLM_API_KEY")
         
         if llm_base_url:
+            if not (llm_base_url.startswith("http://") or llm_base_url.startswith("https://")):
+                raise ValueError(
+                    f"LLM_BASE_URL format invalid, must start with http:// or https://, current: {llm_base_url}"
+                )
             os.environ["OPENAI_API_BASE_URL"] = llm_base_url
+        else:
+            os.environ.pop("OPENAI_API_BASE_URL", None)
         
         print(f"LLM配置: model={llm_model}, base_url={llm_base_url[:40] if llm_base_url else '默认'}...")
         

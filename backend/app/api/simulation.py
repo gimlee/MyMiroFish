@@ -760,7 +760,26 @@ def get_simulation(simulation_id: str):
                 "error": f"模拟不存在: {simulation_id}"
             }), 404
         
+        # 同步 runner 状态到 simulation 状态，避免前端长期显示 running
+        run_state = SimulationRunner.get_run_state(simulation_id)
+        if run_state:
+            runner_status = run_state.runner_status.value
+            if runner_status == "completed" and state.status == SimulationStatus.RUNNING:
+                state.status = SimulationStatus.COMPLETED
+                manager._save_simulation_state(state)
+            elif runner_status == "failed" and state.status == SimulationStatus.RUNNING:
+                state.status = SimulationStatus.FAILED
+                if not state.error and run_state.error:
+                    state.error = run_state.error
+                manager._save_simulation_state(state)
+            elif runner_status == "stopped" and state.status == SimulationStatus.RUNNING:
+                state.status = SimulationStatus.STOPPED
+                manager._save_simulation_state(state)
+
         result = state.to_dict()
+        if run_state:
+            result["runner_status"] = run_state.runner_status.value
+            result["run_error"] = run_state.error
         
         # 如果模拟已准备好，附加运行说明
         if state.status == SimulationStatus.READY:

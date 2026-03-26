@@ -32,6 +32,17 @@ _cleanup_registered = False
 IS_WINDOWS = sys.platform == 'win32'
 
 
+def _explain_exit_code(exit_code: int) -> str:
+    """Human-readable hint for common process exit codes."""
+    if exit_code == 3221225477:  # 0xC0000005
+        return "Windows native crash (0xC0000005 / Access Violation), commonly triggered by native dependency crash or memory pressure."
+    if exit_code == -9:
+        return "Process killed by SIGKILL."
+    if exit_code == -15:
+        return "Process terminated by SIGTERM."
+    return "Unknown process failure."
+
+
 class RunnerStatus(str, Enum):
     """运行器状态"""
     IDLE = "idle"
@@ -548,7 +559,10 @@ class SimulationRunner:
                                 error_info = f.read()[-2000:]  # 取最后2000字符
                     except Exception:
                         pass
-                    state.error = f"进程退出码: {exit_code}, 错误: {error_info}"
+                    exit_hint = _explain_exit_code(exit_code)
+                    if "Rate limit exhausted" in error_info or "rate limit" in error_info.lower():
+                        exit_hint = f"{exit_hint} Upstream LLM rate limit was observed in simulation.log."
+                    state.error = f"进程退出码: {exit_code} ({exit_hint}), 错误: {error_info}"
                     logger.error(f"模拟失败: {simulation_id}, error={state.error}")
                 else:
                     # 旧监控线程感知到被主动 kill（exit_code < 0）的旧进程退出，属于正常流程。
