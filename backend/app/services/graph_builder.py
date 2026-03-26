@@ -62,7 +62,7 @@ class GraphBuilderService:
         graph_name: str = "MiroFish Graph",
         chunk_size: int = 500,
         chunk_overlap: int = 50,
-        batch_size: int = 3
+        batch_size: Optional[int] = None
     ) -> str:
         """
         异步构建图谱
@@ -78,12 +78,15 @@ class GraphBuilderService:
         Returns:
             任务ID
         """
+        batch_size = batch_size or Config.GRAPH_BUILD_BATCH_SIZE
+
         # 创建任务
         task_id = self.task_manager.create_task(
             task_type="graph_build",
             metadata={
                 "graph_name": graph_name,
                 "chunk_size": chunk_size,
+                "batch_size": batch_size,
                 "text_length": len(text),
             }
         )
@@ -156,7 +159,7 @@ class GraphBuilderService:
             self.task_manager.update_task(
                 task_id,
                 progress=60,
-                message="等待Zep处理数据..."
+                message="等待处理数据..."
             )
             
             self._wait_for_episodes(
@@ -294,7 +297,7 @@ class GraphBuilderService:
         self,
         graph_id: str,
         chunks: List[str],
-        batch_size: int = 3,
+        batch_size: Optional[int] = None,
         progress_callback: Optional[Callable] = None
     ) -> List[str]:
         """分批添加文本到图谱，返回所有 episode 的 uuid 列表"""
@@ -303,8 +306,9 @@ class GraphBuilderService:
 
         episode_uuids = []
         total_chunks = len(chunks)
+        batch_size = batch_size or Config.GRAPH_BUILD_BATCH_SIZE
 
-        build_logger.debug(f"[add_text_batches] 开始添加 {total_chunks} 个块，batch_size={batch_size}")
+        build_logger.info(f"[add_text_batches] 开始添加 {total_chunks} 个块，batch_size={batch_size}")
 
         for i in range(0, total_chunks, batch_size):
             batch_chunks = chunks[i:i + batch_size]
@@ -318,17 +322,17 @@ class GraphBuilderService:
                     progress
                 )
 
-            build_logger.debug(f"[add_text_batches] 准备发送批次 {batch_num}/{total_batches}")
+            build_logger.info(f"[add_text_batches] 准备发送批次 {batch_num}/{total_batches}")
 
             # 发送到图谱
             try:
                 # 使用适配器的批量添加方法
-                build_logger.debug(f"[add_text_batches] 调用 kg.add_episodes_batch...")
+                build_logger.info(f"[add_text_batches] 调用 kg.add_episodes_batch...")
                 batch_result = self.kg.add_episodes_batch(
                     graph_id=graph_id,
                     texts=batch_chunks
                 )
-                build_logger.debug(f"[add_text_batches] 批次 {batch_num} 发送完成")
+                build_logger.info(f"[add_text_batches] 批次 {batch_num} 发送完成")
 
                 # 收集返回的 episode uuid（兼容 dict 和对象两种格式）
                 if batch_result and isinstance(batch_result, list):
@@ -339,7 +343,7 @@ class GraphBuilderService:
                             ep_uuid = getattr(ep, 'uuid_', None) or getattr(ep, 'uuid', None)
                         if ep_uuid:
                             episode_uuids.append(ep_uuid)
-                            build_logger.debug(f"[add_text_batches] 收集到 episode uuid: {ep_uuid}")
+                            build_logger.info(f"[add_text_batches] 收集到 episode uuid: {ep_uuid}")
 
                 # 避免请求过快
                 time.sleep(1)

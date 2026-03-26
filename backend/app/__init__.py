@@ -4,6 +4,7 @@ MiroFish Backend - Flask应用工厂
 
 import os
 import warnings
+import logging
 
 # 抑制 multiprocessing resource_tracker 的警告（来自第三方库如 transformers）
 # 需要在所有其他导入之前设置
@@ -36,7 +37,11 @@ def create_app(config_class=Config):
         app.json.ensure_ascii = False
     
     # 设置日志
-    logger = setup_logger('mirofish')
+    logger = setup_logger('mirofish', app.config.get('LOG_LEVEL', 'INFO'))
+    for logger_name in ('werkzeug', 'flask.app'):
+        ext_logger = logging.getLogger(logger_name)
+        ext_logger.handlers.clear()
+        ext_logger.propagate = True
     
     # 只在 reloader 子进程中打印启动信息（避免 debug 模式下打印两次）
     is_reloader_process = os.environ.get('WERKZEUG_RUN_MAIN') == 'true'

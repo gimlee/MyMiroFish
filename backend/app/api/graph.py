@@ -338,8 +338,9 @@ def build_graph():
         
         # 获取配置
         graph_name = data.get('graph_name', project.name or 'MiroFish Graph')
-        chunk_size = data.get('chunk_size', project.chunk_size or Config.DEFAULT_CHUNK_SIZE)
-        chunk_overlap = data.get('chunk_overlap', project.chunk_overlap or Config.DEFAULT_CHUNK_OVERLAP)
+        chunk_size = data.get('chunk_size', Config.DEFAULT_CHUNK_SIZE)
+        chunk_overlap = data.get('chunk_overlap', Config.DEFAULT_CHUNK_OVERLAP)
+        batch_size = data.get('batch_size', Config.GRAPH_BUILD_BATCH_SIZE)
         
         # 更新项目配置
         project.chunk_size = chunk_size
@@ -436,17 +437,17 @@ def build_graph():
                     progress=15
                 )
 
-                build_logger.debug(f"[{task_id}] 准备添加文本，共 {total_chunks} 个块")
+                build_logger.info(f"[{task_id}] 准备添加文本，共 {total_chunks} 个块")
                 episode_uuids = builder.add_text_batches(
                     graph_id,
                     chunks,
-                    batch_size=3,
+                    batch_size=batch_size,
                     progress_callback=add_progress_callback
                 )
-                build_logger.debug(f"[{task_id}] 文本添加完成，共 {len(episode_uuids)} 个 episode")
+                build_logger.info(f"[{task_id}] 文本添加完成，共 {len(episode_uuids)} 个 episode")
                 
                 # 等待Zep处理完成（查询每个episode的processed状态）
-                build_logger.debug(f"[{task_id}] 开始等待处理，共 {len(episode_uuids)} 个 episode")
+                build_logger.info(f"[{task_id}] 开始等待处理，共 {len(episode_uuids)} 个 episode")
                 task_manager.update_task(
                     task_id,
                     message="等待Zep处理数据...",
