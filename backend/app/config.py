@@ -92,9 +92,9 @@ class Config:
     LLM_TIMEOUT = int(os.environ.get('LLM_TIMEOUT', '120'))
     
     @classmethod
-    def validate(cls):
+    def validate(cls) -> list[str]:
         """验证必要配置"""
-        errors = []
+        errors: list[str] = []
         if not cls.LLM_API_KEY:
             errors.append("LLM_API_KEY 未配置")
 
